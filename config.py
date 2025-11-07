@@ -7,6 +7,7 @@ CHUNK_SIZE = 2 * 1024 * 1024  # 2MB
 # Node addresses
 NAMENODE_IP = "127.0.0.1"
 NAMENODE_PORT = 10000
+NAMENODE_HEARTBEAT_PORT = 10009
 
 # Datanode configuration
 DATANODES = {
