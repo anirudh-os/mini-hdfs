@@ -6,12 +6,13 @@ import json
 import logging
 import sys
 import os
+import time
 import uuid
 import math
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from config import NAMENODE_IP, NAMENODE_PORT, DATANODES, CHUNK_SIZE
+from config import NAMENODE_IP, NAMENODE_PORT, NAMENODE_HEARTBEAT_PORT, DATANODES, CHUNK_SIZE
 
 # --- Setup Logging ---
 logging.basicConfig(
@@ -29,10 +30,14 @@ class Namenode:
             "files": {},  # Stores committed file metadata
             "pending_files": {} # Stores info during upload
         }
+        self.datanode_status = {
+            dn_id: {"status": "UNKNOWN", "last_seen": 0} 
+            for dn_id in DATANODES
+        }
         self.datanode_status = {dn_id: {"status": "UNKNOWN"} for dn_id in DATANODES}
         self.metadata_lock = threading.Lock()
         logging.info("Namenode initialized.")
-        # TODO: Start heartbeat monitor thread here
+        # TODO: Add a thread to periodically check for dead nodes        
 
     def start_server(self):
         """Starts the main TCP listener for client API requests."""
@@ -50,6 +55,50 @@ class Namenode:
                 args=(conn,)
             )
             handler_thread.start()
+    
+    def start_heartbeat_listener(self):
+        """Starts a separate TCP listener for Datanode heartbeats."""
+        server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server_socket.bind((NAMENODE_IP, NAMENODE_HEARTBEAT_PORT))
+        server_socket.listen(5)
+        logging.info(f"Namenode heartbeat listener running on {NAMENODE_IP}:{NAMENODE_HEARTBEAT_PORT}")
+
+        while True:
+            conn, addr = server_socket.accept()
+            logging.debug(f"Accepted heartbeat connection from {addr}")
+            # Heartbeats are small, we can handle them in the same thread
+            # or a new one. A new one is safer.
+            hb_thread = threading.Thread(
+                target=self.handle_heartbeat, 
+                args=(conn,)
+            )
+            hb_thread.start()
+    
+    def handle_heartbeat(self, conn):
+        """Handles a single heartbeat message."""
+        try:
+            data = conn.recv(1024).decode('utf-8')
+            if not data:
+                return
+
+            request = json.loads(data)
+            
+            if request['type'] == 'heartbeat':
+                node_id = request['node_id']
+                if node_id in self.datanode_status:
+                    with self.metadata_lock:
+                        self.datanode_status[node_id]['status'] = "ALIVE"
+                        self.datanode_status[node_id]['last_seen'] = time.time()
+                    logging.debug(f"Heartbeat received from {node_id}")
+                else:
+                    logging.warning(f"Heartbeat from unknown node: {node_id}")
+            else:
+                logging.warning(f"Received non-heartbeat on heartbeat port: {request.get('type')}")
+
+        except Exception as e:
+            logging.error(f"Error handling heartbeat: {e}")
+        finally:
+            conn.close()
 
     def handle_client_request(self, conn):
         """Handles a single request from the Client API."""
@@ -133,6 +182,12 @@ class Namenode:
 # --- Main Execution ---
 if __name__ == "__main__":
     namenode = Namenode()
+    
+    # Thread to handle the incoming heartbeat messages
+    heartbeat_listener_thread = threading.Thread(target=namenode.start_heartbeat_listener)
+    heartbeat_listener_thread.daemon = True
+    heartbeat_listener_thread.start()
+    
     # We run the server in a separate thread so we can add more logic
     # (like the heartbeat listener) in the main thread or other threads.
     listener_thread = threading.Thread(target=namenode.start_server)
